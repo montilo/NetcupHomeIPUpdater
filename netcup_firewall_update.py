@@ -291,6 +291,28 @@ def show_rules(token: str):
                       f"Port {rule.get('destinationPorts','*'):<6}  von {src_str}")
             else:
                 print(f"     ✗ {rule_desc:<25}  ← NICHT GEFUNDEN in Policy!")
+        print()    
+    print()
+    log("INFO", "=== Alle vorhandenen Regeln ===")
+    print()
+    
+    shown_policies = set()
+    for policy_id in rules_config:
+        if policy_id in shown_policies:
+            continue
+        shown_policies.add(policy_id)
+        
+        policy = get_policy(token, policy_id)
+        if not policy:
+            continue
+        
+        print(f"  Policy '{policy.get('name')}' (ID: {policy_id}):")
+        for r in policy.get("rules", []):
+            desc = r.get('description', '?')
+            sources = r.get("sources", [])
+            src_str = ", ".join(sources) if sources else "(alle IPs)"
+            ports = r.get('destinationPorts', '*')
+            print(f"    • \"{desc}\"  Port {ports}  von {src_str}")
         print()
 
 
