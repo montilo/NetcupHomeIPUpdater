@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """
 Netcup SCP Firewall IP-Updater
-Aktualisiert beliebig viele Firewall-Regeln mit der aktuellen Home-IP.
+Aktualisiert Firewall-Regeln mit der aktuellen Home-IP (IPv4 und/oder IPv6).
+
+Konfiguration: config.yaml im gleichen Verzeichnis wie das Script
 """
 
 import requests
@@ -12,53 +14,48 @@ import time
 import argparse
 import datetime
 from pathlib import Path
+from typing import Optional
+
+try:
+    import yaml
+except ImportError:
+    print("ERROR: PyYAML nicht installiert.")
+    print("Installation: pip install PyYAML --break-system-packages")
+    sys.exit(1)
 
 
-
-# KONFIGURATION
-# Interne User-ID (nicht der Login-Name!)
-# Herausfinden mit: python3 netcup_firewall_update.py --whoami
-USER_ID = "123456"
-
-# Token- und Log-Dateien
-REFRESH_TOKEN_FILE = Path.home() / ".netcup_refresh_token"
-LOGFILE            = Path.home() / ".netcup_firewall_update.log"
-
-# ----------------------------------------------------------------------------
-# Regeln die mit der Home-IP aktualisiert werden sollen
-#
-# Format pro Eintrag:
-#   "POLICY_ID": ["REGEL_BESCHREIBUNG_1", "REGEL_BESCHREIBUNG_2", ...]
-#
-# Beispiel mit einer Policy und mehreren Regeln:
-#   RULES = {
-#       "12345": ["SSH_FROM_HOME", "ADMIN_FROM_HOME", "GRAFANA_FROM_HOME"],
-#   }
-#
-# Beispiel mit mehreren Policies:
-#   RULES = {
-#       "12345": ["SSH_FROM_HOME"],
-#       "67890": ["VPN_HOME", "BACKUP_HOME"],
-#   }
-# ----------------------------------------------------------------------------
-RULES = {
-    "55078": [
-        "SSH_FROM_HOME",
-        # weitere Regeln hier eintragen, z.B.:
-        # "HTTPS",
-        # "...",
-    ],
-}
-
-
-# API-Konstanten
 API_BASE   = "https://www.servercontrolpanel.de/scp-core/api/v1"
 TOKEN_URL  = "https://www.servercontrolpanel.de/realms/scp/protocol/openid-connect/token"
 DEVICE_URL = "https://www.servercontrolpanel.de/realms/scp/protocol/openid-connect/auth/device"
 CLIENT_ID  = "scp"
 
 
-# Hilfsfunktionen
+def load_config(config_path: Optional[Path] = None) -> dict:
+    """Config-Datei laden"""
+    if config_path is None:
+        # Im gleichen Verzeichnis wie das Script
+        config_path = Path(__file__).parent / "config.yaml"
+
+    if not config_path.exists():
+        print(f"ERROR: Config-Datei nicht gefunden: {config_path}")
+        print(f"\nBitte erstelle eine config.yaml - siehe README.md")
+        sys.exit(1)
+
+    with open(config_path) as f:
+        config = yaml.safe_load(f)
+
+    # Pfade expandieren (~ zu Home-Verzeichnis)
+    if "refresh_token_file" in config:
+        config["refresh_token_file"] = Path(config["refresh_token_file"]).expanduser()
+    if "logfile" in config:
+        config["logfile"] = Path(config["logfile"]).expanduser()
+
+    return config
+
+
+CONFIG = load_config()
+
+
 def log(level: str, message: str):
     ts = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     colors = {
@@ -69,18 +66,23 @@ def log(level: str, message: str):
     }
     reset = "\033[0m"
     print(f"{colors.get(level, '')}[{ts}] [{level}] {message}{reset}")
-    try:
-        with open(LOGFILE, "a") as f:
-            f.write(f"[{ts}] [{level}] {message}\n")
-    except Exception:
-        pass
+
+    logfile = CONFIG.get("logfile")
+    if logfile:
+        try:
+            with open(logfile, "a") as f:
+                f.write(f"[{ts}] [{level}] {message}\n")
+        except Exception:
+            pass
 
 
 def get_access_token() -> str:
-    if not REFRESH_TOKEN_FILE.exists():
+    token_file = CONFIG["refresh_token_file"]
+    if not token_file.exists():
         log("ERROR", f"Kein Refresh-Token! Bitte zuerst: {sys.argv[0]} --setup")
         sys.exit(1)
-    rt = REFRESH_TOKEN_FILE.read_text().strip()
+
+    rt = token_file.read_text().strip()
     resp = requests.post(TOKEN_URL, data={
         "client_id": CLIENT_ID,
         "grant_type": "refresh_token",
@@ -96,25 +98,44 @@ def get_access_token() -> str:
         sys.exit(1)
     nr = data.get("refresh_token")
     if nr:
-        REFRESH_TOKEN_FILE.write_text(nr)
-        REFRESH_TOKEN_FILE.chmod(0o600)
+        token_file.write_text(nr)
+        token_file.chmod(0o600)
+
     return at
 
 
-def get_public_ip() -> str:
-    for url in ["https://api.ipy.ch", "https://api.ipify.org", "https://ifconfig.me/ip", "https://icanhazip.com"]:
+def get_public_ip(ip_type: str = "ipv4") -> Optional[str]:
+    """
+    Oeffentliche IP ermitteln
+    ip_type: 'ipv4' oder 'ipv6'
+    """
+    services = CONFIG.get("ip_services", {}).get(ip_type, [])
+
+    if not services:
+        log("ERROR", f"Keine IP-Services fuer {ip_type} konfiguriert!")
+        return None
+
+    for url in services:
         try:
-            ip = requests.get(url, timeout=5).text.strip()
-            if re.match(r"^\d{1,3}(\.\d{1,3}){3}$", ip):
+            resp = requests.get(url, timeout=5)
+            ip = resp.text.strip()
+
+            # Validierung
+            if ip_type == "ipv4" and re.match(r"^\d{1,3}(\.\d{1,3}){3}$", ip):
+                return ip
+            elif ip_type == "ipv6" and ":" in ip:
+                # Einfache IPv6-Validierung
                 return ip
         except Exception:
             continue
-    log("ERROR", "Konnte oeffentliche IP nicht ermitteln!")
-    sys.exit(1)
+
+    log("ERROR", f"Konnte {ip_type.upper()} nicht ermitteln!")
+    return None
 
 
 def get_policy(token: str, policy_id: str) -> dict:
-    url = f"{API_BASE}/users/{USER_ID}/firewall-policies/{policy_id}"
+    user_id = CONFIG["user_id"]
+    url = f"{API_BASE}/users/{user_id}/firewall-policies/{policy_id}"
     resp = requests.get(url,
         headers={"Authorization": f"Bearer {token}", "Accept": "application/json"},
         timeout=30)
@@ -125,7 +146,8 @@ def get_policy(token: str, policy_id: str) -> dict:
 
 
 def put_policy(token: str, policy_id: str, payload: dict) -> bool:
-    url = f"{API_BASE}/users/{USER_ID}/firewall-policies/{policy_id}"
+    user_id = CONFIG["user_id"]
+    url = f"{API_BASE}/users/{user_id}/firewall-policies/{policy_id}"
     resp = requests.put(url,
         headers={
             "Authorization": f"Bearer {token}",
@@ -207,16 +229,18 @@ def setup_auth():
         log("ERROR", f"Kein Refresh-Token: {tr.text}")
         sys.exit(1)
 
-    REFRESH_TOKEN_FILE.write_text(rt)
-    REFRESH_TOKEN_FILE.chmod(0o600)
-    log("SUCCESS", f"Token gespeichert: {REFRESH_TOKEN_FILE}")
+    token_file = CONFIG["refresh_token_file"]
+    token_file.write_text(rt)
+    token_file.chmod(0o600)
+    log("SUCCESS", f"Token gespeichert: {token_file}")
     print()
     whoami(get_access_token())
 
 
 def whoami(token: str):
     """Interne User-ID anzeigen"""
-    r = requests.get(f"{API_BASE}/users/{USER_ID}",
+    user_id = CONFIG["user_id"]
+    r = requests.get(f"{API_BASE}/users/{user_id}",
         headers={"Authorization": f"Bearer {token}", "Accept": "application/json"},
         timeout=10)
     if r.status_code == 200:
@@ -224,7 +248,6 @@ def whoami(token: str):
         log("INFO", f"Eingeloggt als: {d.get('firstname')} {d.get('lastname')} "
                     f"(Login: {d.get('username')}, interne ID: {d.get('id')})")
     else:
-        # stattdessen aus dem Token lesen
         import base64
         try:
             part = token.split(".")[1]
@@ -232,17 +255,18 @@ def whoami(token: str):
             payload = json.loads(base64.urlsafe_b64decode(part))
             sub = payload.get("sub", "")
             log("INFO", f"Token-Subject: {sub}")
-            log("WARNING", f"USER_ID={USER_ID} gibt 403 — bitte anpassen!")
+            log("WARNING", f"user_id={user_id} gibt 403 — bitte in config.yaml anpassen!")
         except Exception:
             log("ERROR", "Konnte User-Info nicht abrufen")
 
 
 def show_rules(token: str):
     """Alle konfigurierten Regeln mit aktuellem Status anzeigen"""
+    rules_config = CONFIG.get("rules", {})
     print()
     log("INFO", "=== Konfigurierte Regeln ===")
     print()
-    for policy_id, rule_descriptions in RULES.items():
+    for policy_id, rules in rules_config.items():
         policy = get_policy(token, policy_id)
         if not policy:
             log("ERROR", f"  Policy {policy_id}: nicht abrufbar")
@@ -251,117 +275,143 @@ def show_rules(token: str):
         print(f"  Policy: {policy.get('name', '?')}  (ID: {policy_id})")
         all_rules = {r.get("description"): r for r in policy.get("rules", [])}
 
-        for desc in rule_descriptions:
-            rule = all_rules.get(desc)
+        for rule_entry in rules:
+            if isinstance(rule_entry, dict):
+                rule_desc = list(rule_entry.keys())[0]
+                ip_type = rule_entry[rule_desc]
+            else:
+                rule_desc = rule_entry
+                ip_type = "ipv4"
+
+            rule = all_rules.get(rule_desc)
             if rule:
                 sources = rule.get("sources", [])
-                src_str = ", ".join(sources) if sources else "(alle IPs — noch nicht gesetzt)"
-                print(f"     ✓ {desc:<25}  Port {rule.get('destinationPorts','*'):<6}  von {src_str}")
+                src_str = ", ".join(sources) if sources else "(keine IP gesetzt)"
+                print(f"     ✓ {rule_desc:<25}  [{ip_type.upper():<4}]  "
+                      f"Port {rule.get('destinationPorts','*'):<6}  von {src_str}")
             else:
-                print(f"     ✗ {desc:<25}  ← NICHT GEFUNDEN in Policy!")
+                print(f"     ✗ {rule_desc:<25}  ← NICHT GEFUNDEN in Policy!")
         print()
-
-    print()
-    log("INFO", "Alle vorhandenen Regeln (zum Hinzufuegen in RULES):")
-    shown = set()
-    for policy_id in RULES:
-        if policy_id in shown:
-            continue
-        shown.add(policy_id)
-        policy = get_policy(token, policy_id)
-        if not policy:
-            continue
-        print(f"\n  Policy '{policy.get('name')}' (ID: {policy_id}):")
-        for r in policy.get("rules", []):
-            sources = r.get("sources", [])
-            src_str = ", ".join(sources) if sources else "(alle IPs)"
-            print(f"    • \"{r.get('description', '?')}\"  "
-                  f"Port {r.get('destinationPorts','*')}  von {src_str}")
 
 
 def list_policies(token: str):
     """Alle verfuegbaren Policies anzeigen"""
-    r = requests.get(f"{API_BASE}/users/{USER_ID}/firewall-policies",
+    user_id = CONFIG["user_id"]
+    r = requests.get(f"{API_BASE}/users/{user_id}/firewall-policies",
         headers={"Authorization": f"Bearer {token}", "Accept": "application/json"},
         timeout=30)
+
     if r.status_code != 200:
         log("ERROR", f"HTTP {r.status_code}: {r.text[:200]}")
         return
+
     print()
     log("INFO", "Verfuegbare Firewall-Policies:")
     print()
     for p in r.json():
         print(f"  ID: {str(p.get('id')):<8}  Name: {p.get('name')}")
     print()
-    log("INFO", "Regeln einer Policy anzeigen:")
-    print(f"  python3 {sys.argv[0]} --rules")
+    log("INFO", "In config.yaml unter 'rules:' eintragen")
 
 
 def main(force: bool = False):
     log("INFO", "=== Netcup Firewall IP-Update ===")
-    token  = get_access_token()
-    new_ip = get_public_ip()
-    log("INFO", f"Aktuelle oeffentliche IP: {new_ip}")
+    token = get_access_token()
+
+    # Pruefen welche IP-Typen benoetigt werden
+    rules_config = CONFIG.get("rules", {})
+    needs_ipv4 = False
+    needs_ipv6 = False
+
+    for policy_id, rules in rules_config.items():
+        for rule_entry in rules:
+            if isinstance(rule_entry, dict):
+                ip_type = list(rule_entry.values())[0]
+            else:
+                ip_type = "ipv4"
+
+            if ip_type in ("ipv4", "both"):
+                needs_ipv4 = True
+            if ip_type in ("ipv6", "both"):
+                needs_ipv6 = True
+
+    # Nur benoetigte IPs ermitteln
+    ipv4 = get_public_ip("ipv4") if needs_ipv4 else None
+    ipv6 = get_public_ip("ipv6") if needs_ipv6 else None
+
+    if ipv4:
+        log("INFO", f"IPv4: {ipv4}")
+    if ipv6:
+        log("INFO", f"IPv6: {ipv6}")
+
+    if not ipv4 and not ipv6:
+        log("ERROR", "Konnte keine benoetigte IP ermitteln!")
+        sys.exit(1)
 
     total_updated = 0
     total_skipped = 0
     total_failed  = 0
     total_missing = 0
 
-    for policy_id, rule_descriptions in RULES.items():
+    for policy_id, rules in rules_config.items():
         policy = get_policy(token, policy_id)
         if not policy:
-            log("ERROR", f"Policy {policy_id} konnte nicht abgerufen werden — ueberspringe")
-            total_failed += len(rule_descriptions)
+            log("ERROR", f"Policy {policy_id} konnte nicht abgerufen werden")
+            total_failed += len(rules)
             continue
 
         policy_name = policy.get("name", policy_id)
-        changed     = False
+        changed = False
 
-        for desc in rule_descriptions:
-            # Regel in der Policy suchen
-            rule = next((r for r in policy.get("rules", []) if r.get("description") == desc), None)
+        for rule_entry in rules:
+            # Parse Regel-Config (kann String oder Dict sein)
+            if isinstance(rule_entry, dict):
+                rule_desc = list(rule_entry.keys())[0]
+                ip_type = rule_entry[rule_desc]
+            else:
+                rule_desc = rule_entry
+                ip_type = "ipv4"  # Default
+
+            # Regel in Policy finden
+            rule = next((r for r in policy.get("rules", [])
+                        if r.get("description") == rule_desc), None)
 
             if not rule:
-                log("WARNING", f"[{policy_name}] Regel '{desc}' nicht gefunden — ueberspringe")
+                log("WARNING", f"[{policy_name}] Regel '{rule_desc}' nicht gefunden")
                 total_missing += 1
                 continue
 
-            current_sources = rule.get("sources", [])
-            current_ip      = current_sources[0] if current_sources else ""
+            # Neue IP(s) zusammenstellen
+            new_sources = []
+            if ip_type in ("ipv4", "both") and ipv4:
+                new_sources.append(f"{ipv4}/32")
+            if ip_type in ("ipv6", "both") and ipv6:
+                new_sources.append(f"{ipv6}/128")
 
-            if not force and current_ip == f"{new_ip}/32":
-                log("INFO", f"[{policy_name}] '{desc}': bereits aktuell ({new_ip})")
+            if not new_sources:
+                log("WARNING", f"[{policy_name}] '{rule_desc}': Keine IP fuer Typ '{ip_type}' verfuegbar")
+                continue
+
+            current_sources = rule.get("sources", [])
+
+            # Vergleich
+            if not force and set(current_sources) == set(new_sources):
+                log("INFO", f"[{policy_name}] '{rule_desc}': bereits aktuell")
                 total_skipped += 1
                 continue
 
-            log("INFO", f"[{policy_name}] '{desc}': {current_ip or '(keine IP)'} → {new_ip}/32")
-            rule["sources"] = [f"{new_ip}/32"]
+            log("INFO", f"[{policy_name}] '{rule_desc}': {current_sources or '(leer)'} → {new_sources}")
+            rule["sources"] = new_sources
             changed = True
+            total_updated += 1
 
-        # Policy nur einmal schreiben, auch wenn mehrere Regeln geaendert wurden
+        # Policy nur einmal schreiben
         if changed:
-            if put_policy(token, policy_id, policy):
-                updated_count = sum(
-                    1 for desc in rule_descriptions
-                    if any(r.get("description") == desc for r in policy.get("rules", []))
-                    and not (
-                        next((r for r in policy.get("rules", [])
-                              if r.get("description") == desc), {})
-                        .get("sources", []) == [f"{new_ip}/32"]  # war schon korrekt
-                    )
-                )
-
-                changed_rules = [
-                    desc for desc in rule_descriptions
-                    if any(r.get("description") == desc and r.get("sources") == [f"{new_ip}/32"]
-                           for r in policy.get("rules", []))
-                ]
-                log("SUCCESS", f"[{policy_name}] ✓ {len(changed_rules)} Regel(n) aktualisiert")
-                total_updated += len(changed_rules)
-            else:
+            if not put_policy(token, policy_id, policy):
                 log("ERROR", f"[{policy_name}] ✗ Update fehlgeschlagen")
                 total_failed += 1
+            else:
+                log("SUCCESS", f"[{policy_name}] ✓ Aktualisiert")
 
     # Zusammenfassung
     print()
@@ -386,10 +436,9 @@ Verwendung:
   %(prog)s --rules       Konfigurierte Regeln + Status anzeigen
   %(prog)s --policies    Alle verfuegbaren Policies auflisten
   %(prog)s --whoami      Eingeloggten User anzeigen
+  %(prog)s --config FILE Alternative Config-Datei verwenden
 
-Konfiguration (oben im Script):
-  USER_ID  Interne numerische User-ID (nicht der Login-Name!)
-  RULES    Dict: {"policy_id": ["Regel1", "Regel2", ...]}
+Konfiguration: config.yaml im gleichen Verzeichnis
         """
     )
     parser.add_argument("--setup",    action="store_true", help="Einmaliges OAuth2-Login")
@@ -397,7 +446,12 @@ Konfiguration (oben im Script):
     parser.add_argument("--policies", action="store_true", help="Alle Policies auflisten")
     parser.add_argument("--whoami",   action="store_true", help="Eingeloggten User anzeigen")
     parser.add_argument("--force",    action="store_true", help="Immer aktualisieren")
+    parser.add_argument("--config",   type=Path, help="Alternative Config-Datei")
     args = parser.parse_args()
+
+    # Config neu laden falls --config angegeben
+    if args.config:
+        CONFIG = load_config(args.config)
 
     try:
         if args.setup:
