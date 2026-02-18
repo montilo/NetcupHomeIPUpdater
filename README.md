@@ -200,7 +200,6 @@ rules:
     - SSH_FROM_HOME: ipv4
 ```
 
-### Optional: `config.example.yaml` mit Beispiel-Config committen
 ---
 
 ## Sicherheit
