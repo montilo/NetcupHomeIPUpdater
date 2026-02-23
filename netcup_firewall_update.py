@@ -238,26 +238,46 @@ def setup_auth():
 
 
 def whoami(token: str):
-    """Interne User-ID anzeigen"""
-    user_id = CONFIG["user_id"]
-    r = requests.get(f"{API_BASE}/users/{user_id}",
+    """Interne User-ID anzeigen - ermittelt aus eigenen Tasks"""
+    print()
+    log("INFO", "=== Ermittle deine interne User-ID ===")
+    
+    # Tasks abrufen - dort steht executingUser.id
+    r = requests.get(f"{API_BASE}/tasks",
         headers={"Authorization": f"Bearer {token}", "Accept": "application/json"},
         timeout=10)
-    if r.status_code == 200:
-        d = r.json()
-        log("INFO", f"Eingeloggt als: {d.get('firstname')} {d.get('lastname')} "
-                    f"(Login: {d.get('username')}, interne ID: {d.get('id')})")
-    else:
-        import base64
-        try:
-            part = token.split(".")[1]
-            part += "=" * (4 - len(part) % 4)
-            payload = json.loads(base64.urlsafe_b64decode(part))
-            sub = payload.get("sub", "")
-            log("INFO", f"Token-Subject: {sub}")
-            log("WARNING", f"user_id={user_id} gibt 403 — bitte in config.yaml anpassen!")
-        except Exception:
-            log("ERROR", "Konnte User-Info nicht abrufen")
+    
+    if r.status_code != 200:
+        log("ERROR", f"Tasks abrufen fehlgeschlagen: HTTP {r.status_code}")
+        log("INFO", "Bitte schaue im SCP nach deiner User-ID (oben rechts im Menue)")
+        return
+    
+    tasks = r.json()
+    if not tasks:
+        log("WARNING", "Noch keine Tasks vorhanden")
+        log("INFO", "Fuehre einmal ein Update aus, dann nochmal --whoami")
+        log("INFO", "Oder schaue im SCP nach der User-ID (oben rechts im Menue)")
+        return
+    
+    # Erste Task nehmen und executingUser.id extrahieren
+    first_task = tasks[0]
+    user_info = first_task.get("executingUser", {})
+    user_id = user_info.get("id")
+    
+    if not user_id:
+        log("ERROR", "Konnte User-ID nicht aus Tasks extrahieren")
+        log("INFO", "Task-Response:")
+        print(json.dumps(first_task, indent=2)[:500])
+        return
+    
+    print()
+    log("SUCCESS", f"Deine interne User-ID: {user_id}")
+    log("INFO", f"Name: {user_info.get('firstname')} {user_info.get('lastname')}")
+    log("INFO", f"Login: {user_info.get('username')}")
+    print()
+    log("INFO", "Trage diese ID in config.yaml ein:")
+    print(f"  user_id: \"{user_id}\"")
+    print()
 
 
 def show_rules(token: str):
@@ -291,7 +311,7 @@ def show_rules(token: str):
                       f"Port {rule.get('destinationPorts','*'):<6}  von {src_str}")
             else:
                 print(f"     ✗ {rule_desc:<25}  ← NICHT GEFUNDEN in Policy!")
-        print()    
+        print()
     print()
     log("INFO", "=== Alle vorhandenen Regeln ===")
     print()
