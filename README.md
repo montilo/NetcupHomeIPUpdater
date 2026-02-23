@@ -208,11 +208,11 @@ rules:
 # Script
 chmod 700 netcup_firewall_update.py
 
-# Token-Datei ist automatisch chmod 600
-ls -la ~/.netcup_refresh_token
-
 # Config-Datei
 chmod 600 config.yaml
+
+# Token-Datei ist automatisch chmod 600
+ls -la ~/.netcup_refresh_token
 ```
 
 ---
