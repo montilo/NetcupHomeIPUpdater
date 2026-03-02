@@ -72,8 +72,8 @@ rules:
 ```
 
 **IP-Typen:**
-- `ipv4` — nur IPv4-Adresse (z.B. `82.140.62.175/32`)
-- `ipv6` — nur IPv6-Adresse (z.B. `2a02:8109:abcd::/64`)
+- `ipv4` — nur IPv4-Adresse (z.B. `198.51.100.1/32`)
+- `ipv6` — nur IPv6-Adresse (z.B. `2001:db8:1234:1::/64`)
 - `both` — beide IPs als separate Einträge
 
 ### 5. Testen
@@ -174,7 +174,7 @@ ip_services:
 
 ### Prefix vs. einzelne Adresse
 
-- Wenn dein IP-Service ein `/64`-Prefix zurückgibt (z.B. `2a02:8109:abcd::/64`), wird das direkt verwendet
+- Wenn dein IP-Service ein `/64`-Prefix zurückgibt (z.B. `2001:db8:1234:1::/64`), wird das direkt verwendet
 - Wenn eine einzelne IPv6-Adresse zurückgegeben wird, fügt das Script `/128` hinzu
 
 ---
